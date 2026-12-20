@@ -694,7 +694,26 @@
     ],
     "no_auto_update_app": {
         "active": true,
-        "help_device": "no_device",
+        "help_device": [
+        {
+            "deviceId": "CY1GQHF1",
+            "note": "Mo cap nhat Katniss + Remote",
+            "packages": [
+                "com.google.android.katniss",
+                "com.google.android.tv.remote.service"
+            ]
+        },
+        {
+            "deviceId": "AB12CD34",
+            "note": "Mo chan toan bo",
+            "packages": ["*"]
+        },
+        {
+            "deviceId": "ABCXYZ",
+            "note": "Chan toan bo",
+            "packages": []
+        }
+    ],
         "applications": [
             {
                 "packageName": "com.google.android.katniss",
