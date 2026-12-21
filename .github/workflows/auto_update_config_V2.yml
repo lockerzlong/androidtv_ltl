@@ -210,20 +210,18 @@ jobs:
             [ "$i" -eq 3 ] && exit 1
           done
 
-      - name: Purge jsDelivr Cache ONLY for config_v2.json
+      - name: Verify GitHub Raw & best-effort purge jsDelivr fallback
         if: steps.prepare.outputs.need_update == 'true'
         run: |
-          echo "⏳ Chờ 15 giây để GitHub đồng bộ commit config_v2.json..."
-          sleep 15
+          echo "⏳ Chờ 10 giây để GitHub đồng bộ commit config_v2.json..."
+          sleep 10
 
+          RAW_URL="https://raw.githubusercontent.com/${{ github.repository }}/main/LauncherCustomizer/config_v2.json"
+          RAW_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$RAW_URL")
+          echo "🌐 Kiểm tra GitHub Raw (nguồn chính): HTTP $RAW_CODE -> $RAW_URL"
+
+          # Gửi đúng 1 lần purge dự phòng cho jsDelivr (không lặp để tránh dính throttled)
           PURGE_URL="https://purge.jsdelivr.net/gh/${{ github.repository }}@main/LauncherCustomizer/config_v2.json"
-          echo "⚡ Purge jsDelivr cache: $PURGE_URL"
-          for i in 1 2; do
-            RESPONSE=$(curl -s -X GET "$PURGE_URL")
-            echo "📥 Phản hồi lần $i: $RESPONSE"
-            if echo "$RESPONSE" | grep -qi '"status":"finished"'; then
-              break
-            fi
-            sleep 10
-          done
-          echo "🎉 Hoàn thành! background_v2.png dùng @commit_sha bất biến, không động chạm tới background.png cũ."
+          RESPONSE=$(curl -s -X GET "$PURGE_URL" || true)
+          echo "📥 Purge fallback jsDelivr (tùy chọn): $RESPONSE"
+          echo "🎉 Hoàn thành! Client đọc config_v2.json từ GitHub Raw + tải ảnh background_v2.png qua @commit_sha bất biến."
