@@ -1,12 +1,20 @@
-name: Auto Update Config V2 (@commit_sha + SHA-256)
+name: Auto Update Config V2 (Auto Rename background_v2.png + @commit_sha + SHA-256)
 
 on:
   push:
     branches:
       - main
     paths:
-      - 'LauncherCustomizer/background.png'
+      - 'LauncherCustomizer/*.png'
+      - 'LauncherCustomizer/*.PNG'
+      - 'LauncherCustomizer/*.jpg'
+      - 'LauncherCustomizer/*.JPG'
+      - 'LauncherCustomizer/*.jpeg'
+      - 'LauncherCustomizer/*.JPEG'
+      - 'LauncherCustomizer/*.webp'
+      - 'LauncherCustomizer/*.WEBP'
       - 'LauncherCustomizer/config_v2.json'
+      - '!LauncherCustomizer/background.png'
   workflow_dispatch:
 
 concurrency:
@@ -16,7 +24,7 @@ concurrency:
 jobs:
   update-config-v2:
     runs-on: ubuntu-latest
-    # Chặn vòng lặp nếu commit này do chính bot tạo ra
+    # Chặn vòng lặp nếu commit này do chính bot V2 tạo ra
     if: "!startsWith(github.event.head_commit.message, 'Bot: Update config_v2')"
     permissions:
       contents: write
@@ -27,23 +35,87 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check files and compute @commit_sha + SHA-256
-        id: check
+      - name: Detect uploaded image & rename to background_v2.png
+        id: prepare
         run: |
           set -e
-          BG_FILE="LauncherCustomizer/background.png"
+          BG_FILE="LauncherCustomizer/background_v2.png"
+          LEGACY_BG="LauncherCustomizer/background.png"
           CFG_FILE="LauncherCustomizer/config_v2.json"
 
-          if [ ! -f "$BG_FILE" ]; then
-            echo "❌ Không tìm thấy $BG_FILE"
-            exit 1
-          fi
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
           if [ ! -f "$CFG_FILE" ]; then
             echo "❌ Không tìm thấy $CFG_FILE"
             exit 1
           fi
 
-          # Luôn lấy đúng commit SHA gần nhất của background.png (URL immutable trên jsDelivr, 0% dính cache cũ)
+          # Lấy danh sách file mới/sửa trong commit vừa push (hỗ trợ tên file tiếng Việt / có khoảng trắng)
+          CHANGED_FILES=""
+          if [ "${{ github.event_name }}" = "push" ]; then
+            CHANGED_FILES=$(git -c core.quotepath=false diff --name-only --diff-filter=AM HEAD~1 HEAD || true)
+          fi
+
+          # Tìm ảnh mới upload vào trực tiếp thư mục LauncherCustomizer/ (KHÔNG động tới background.png cũ)
+          UPLOADED_IMG=""
+          while IFS= read -r FILE; do
+            [ -z "$FILE" ] && continue
+            [ "$FILE" = "$LEGACY_BG" ] && continue
+            [ "$FILE" = "$BG_FILE" ] && continue
+            case "$FILE" in
+              LauncherCustomizer/*/*) continue ;; # Bỏ qua thư mục con
+              LauncherCustomizer/*.png|LauncherCustomizer/*.PNG|\
+              LauncherCustomizer/*.jpg|LauncherCustomizer/*.JPG|\
+              LauncherCustomizer/*.jpeg|LauncherCustomizer/*.JPEG|\
+              LauncherCustomizer/*.webp|LauncherCustomizer/*.WEBP)
+                if [ -f "$FILE" ]; then
+                  UPLOADED_IMG="$FILE"
+                fi
+                ;;
+            esac
+          done <<< "$CHANGED_FILES"
+
+          # Dự phòng: nếu trong LauncherCustomizer/ có sẵn ảnh lẻ (khác background.png & background_v2.png) khi chạy thủ công
+          if [ -z "$UPLOADED_IMG" ] && [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            shopt -s nullglob nocaseglob
+            for F in LauncherCustomizer/*.png LauncherCustomizer/*.jpg LauncherCustomizer/*.jpeg LauncherCustomizer/*.webp; do
+              [ "$F" = "$LEGACY_BG" ] && continue
+              [ "$F" = "$BG_FILE" ] && continue
+              UPLOADED_IMG="$F"
+              break
+            done
+            shopt -u nullglob nocaseglob
+          fi
+
+          RENAMED=false
+          if [ -n "$UPLOADED_IMG" ]; then
+            echo "🔄 Phát hiện ảnh mới upload: '$UPLOADED_IMG' -> tự động đổi tên thành '$BG_FILE'"
+            git pull --rebase origin main
+            mv -f "$UPLOADED_IMG" "$BG_FILE"
+            git add -A LauncherCustomizer/
+            if ! git diff --cached --quiet; then
+              git commit -m "Bot: Update config_v2 image (rename to background_v2.png)"
+              for i in 1 2 3; do
+                if git push origin main; then
+                  echo "🚀 Đã push $BG_FILE thành công."
+                  break
+                fi
+                echo "⚠️ Push $BG_FILE bị xung đột (lần $i), đang rebase lại..."
+                git pull --rebase origin main
+                [ "$i" -eq 3 ] && exit 1
+              done
+              RENAMED=true
+            fi
+          fi
+
+          if [ ! -f "$BG_FILE" ]; then
+            echo "⚠️ Chưa có $BG_FILE. Hãy upload 1 file ảnh vào thư mục LauncherCustomizer/ (khác background.png)."
+            echo "need_update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Lấy commit SHA bất biến của background_v2.png ĐÃ CÓ trên origin/main
           BG_SHA_COMMIT=$(git log -n 1 --format=%h -- "$BG_FILE")
           BG_SHA256=$(sha256sum "$BG_FILE" | awk '{print $1}')
           BG_SIZE=$(stat -c%s "$BG_FILE")
@@ -53,22 +125,12 @@ jobs:
           CUR_BG_SHA256=$(jq -r '.background_sha256 // ""' "$CFG_FILE")
           CUR_BG_SIZE=$(jq -r '.background_size // 0' "$CFG_FILE")
 
-          CHANGED_FILES=""
-          if [ "${{ github.event_name }}" = "push" ]; then
-            CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD || true)
-          fi
-
-          BG_PUSHED=false
-          if echo "$CHANGED_FILES" | grep -qx "$BG_FILE"; then
-            BG_PUSHED=true
-          fi
-
           NEED_UPDATE=false
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "🔧 Chạy thủ công (workflow_dispatch) -> buộc cập nhật config_v2.json"
+            echo "🔧 Chạy thủ công (workflow_dispatch) -> cập nhật config_v2.json"
             NEED_UPDATE=true
-          elif [ "$CUR_BG_URL" != "$BG_URL" ] || [ "$CUR_BG_SHA256" != "$BG_SHA256" ] || [ "$CUR_BG_SIZE" != "$BG_SIZE" ]; then
-            echo "🎯 Phát hiện background.png thay đổi (commit=$BG_SHA_COMMIT, sha256=${BG_SHA256:0:12}, size=$BG_SIZE)"
+          elif [ "$RENAMED" = "true" ] || [ "$CUR_BG_URL" != "$BG_URL" ] || [ "$CUR_BG_SHA256" != "$BG_SHA256" ] || [ "$CUR_BG_SIZE" != "$BG_SIZE" ]; then
+            echo "🎯 Phát hiện background_v2.png thay đổi (commit=$BG_SHA_COMMIT, sha256=${BG_SHA256:0:12}, size=$BG_SIZE)"
             NEED_UPDATE=true
           elif echo "$CHANGED_FILES" | grep -qx "$CFG_FILE"; then
             echo "📝 Phát hiện config_v2.json thay đổi (ví dụ danh sách app yêu thích) -> tự tăng timestamp"
@@ -78,23 +140,16 @@ jobs:
           fi
 
           echo "need_update=$NEED_UPDATE" >> "$GITHUB_OUTPUT"
-          echo "bg_pushed=$BG_PUSHED" >> "$GITHUB_OUTPUT"
           echo "bg_url=$BG_URL" >> "$GITHUB_OUTPUT"
           echo "bg_sha256=$BG_SHA256" >> "$GITHUB_OUTPUT"
           echo "bg_size=$BG_SIZE" >> "$GITHUB_OUTPUT"
 
-      - name: Wait for legacy workflow if background.png was pushed
-        if: steps.check.outputs.need_update == 'true' && steps.check.outputs.bg_pushed == 'true'
+      - name: Warm up immutable background_v2.png URL on jsDelivr
+        if: steps.prepare.outputs.need_update == 'true'
         run: |
-          echo "⏳ Chờ 45 giây để workflow cũ (config.json) push xong trước, tránh xung đột git push..."
-          sleep 45
-
-      - name: Warm up immutable background URL on jsDelivr
-        if: steps.check.outputs.need_update == 'true'
-        run: |
-          BG_URL="${{ steps.check.outputs.bg_url }}"
+          BG_URL="${{ steps.prepare.outputs.bg_url }}"
           echo "🌐 Kiểm tra & nạp sẵn ảnh immutable lên edge jsDelivr: $BG_URL"
-          for i in 1 2 3; do
+          for i in 1 2 3 4; do
             CODE=$(curl -s -o /dev/null -w "%{http_code}" -I "$BG_URL")
             echo "  Lần $i -> HTTP $CODE"
             if [ "$CODE" = "200" ]; then
@@ -104,7 +159,7 @@ jobs:
           done
 
       - name: Update, Commit and Push config_v2.json
-        if: steps.check.outputs.need_update == 'true'
+        if: steps.prepare.outputs.need_update == 'true'
         id: update
         run: |
           set -e
@@ -112,17 +167,15 @@ jobs:
 
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-
-          # Đồng bộ commit mới nhất (ví dụ commit config.json từ workflow cũ) trước khi sửa
           git pull --rebase origin main
 
           TIMESTAMP=$(date +%s)
           DATE=$(TZ='Asia/Ho_Chi_Minh' date '+%d/%m/%Y %H:%M:%S')
 
           jq \
-            --arg bg_url "${{ steps.check.outputs.bg_url }}" \
-            --arg bg_sha "${{ steps.check.outputs.bg_sha256 }}" \
-            --argjson bg_size "${{ steps.check.outputs.bg_size }}" \
+            --arg bg_url "${{ steps.prepare.outputs.bg_url }}" \
+            --arg bg_sha "${{ steps.prepare.outputs.bg_sha256 }}" \
+            --argjson bg_size "${{ steps.prepare.outputs.bg_size }}" \
             --arg ts "$TIMESTAMP" \
             --arg dt "$DATE" \
             '.background_url = $bg_url
@@ -147,23 +200,18 @@ jobs:
           fi
 
           git commit -m "Bot: Update config_v2 ($TIMESTAMP)"
-
-          # Thử push tối đa 3 lần kèm pull --rebase phòng có push song song
           for i in 1 2 3; do
             if git push origin main; then
               echo "🚀 Đã push $CFG_FILE thành công."
               break
             fi
-            echo "⚠️ Push bị xung đột (lần $i), đang rebase lại..."
+            echo "⚠️ Push $CFG_FILE bị xung đột (lần $i), đang rebase lại..."
             git pull --rebase origin main
-            if [ "$i" -eq 3 ]; then
-              echo "❌ Không thể push sau 3 lần thử."
-              exit 1
-            fi
+            [ "$i" -eq 3 ] && exit 1
           done
 
       - name: Purge jsDelivr Cache ONLY for config_v2.json
-        if: steps.check.outputs.need_update == 'true'
+        if: steps.prepare.outputs.need_update == 'true'
         run: |
           echo "⏳ Chờ 15 giây để GitHub đồng bộ commit config_v2.json..."
           sleep 15
@@ -178,4 +226,4 @@ jobs:
             fi
             sleep 10
           done
-          echo "🎉 Hoàn thành! (Không cần purge background.png vì đã dùng URL @commit_sha bất biến)"
+          echo "🎉 Hoàn thành! background_v2.png dùng @commit_sha bất biến, không động chạm tới background.png cũ."
