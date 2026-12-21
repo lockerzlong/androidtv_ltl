@@ -1,0 +1,181 @@
+name: Auto Update Config V2 (@commit_sha + SHA-256)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'LauncherCustomizer/background.png'
+      - 'LauncherCustomizer/config_v2.json'
+  workflow_dispatch:
+
+concurrency:
+  group: auto-update-config-v2
+  cancel-in-progress: false
+
+jobs:
+  update-config-v2:
+    runs-on: ubuntu-latest
+    # Chặn vòng lặp nếu commit này do chính bot tạo ra
+    if: "!startsWith(github.event.head_commit.message, 'Bot: Update config_v2')"
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check files and compute @commit_sha + SHA-256
+        id: check
+        run: |
+          set -e
+          BG_FILE="LauncherCustomizer/background.png"
+          CFG_FILE="LauncherCustomizer/config_v2.json"
+
+          if [ ! -f "$BG_FILE" ]; then
+            echo "❌ Không tìm thấy $BG_FILE"
+            exit 1
+          fi
+          if [ ! -f "$CFG_FILE" ]; then
+            echo "❌ Không tìm thấy $CFG_FILE"
+            exit 1
+          fi
+
+          # Luôn lấy đúng commit SHA gần nhất của background.png (URL immutable trên jsDelivr, 0% dính cache cũ)
+          BG_SHA_COMMIT=$(git log -n 1 --format=%h -- "$BG_FILE")
+          BG_SHA256=$(sha256sum "$BG_FILE" | awk '{print $1}')
+          BG_SIZE=$(stat -c%s "$BG_FILE")
+          BG_URL="https://cdn.jsdelivr.net/gh/${{ github.repository }}@${BG_SHA_COMMIT}/${BG_FILE}"
+
+          CUR_BG_URL=$(jq -r '.background_url // ""' "$CFG_FILE")
+          CUR_BG_SHA256=$(jq -r '.background_sha256 // ""' "$CFG_FILE")
+          CUR_BG_SIZE=$(jq -r '.background_size // 0' "$CFG_FILE")
+
+          CHANGED_FILES=""
+          if [ "${{ github.event_name }}" = "push" ]; then
+            CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD || true)
+          fi
+
+          BG_PUSHED=false
+          if echo "$CHANGED_FILES" | grep -qx "$BG_FILE"; then
+            BG_PUSHED=true
+          fi
+
+          NEED_UPDATE=false
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "🔧 Chạy thủ công (workflow_dispatch) -> buộc cập nhật config_v2.json"
+            NEED_UPDATE=true
+          elif [ "$CUR_BG_URL" != "$BG_URL" ] || [ "$CUR_BG_SHA256" != "$BG_SHA256" ] || [ "$CUR_BG_SIZE" != "$BG_SIZE" ]; then
+            echo "🎯 Phát hiện background.png thay đổi (commit=$BG_SHA_COMMIT, sha256=${BG_SHA256:0:12}, size=$BG_SIZE)"
+            NEED_UPDATE=true
+          elif echo "$CHANGED_FILES" | grep -qx "$CFG_FILE"; then
+            echo "📝 Phát hiện config_v2.json thay đổi (ví dụ danh sách app yêu thích) -> tự tăng timestamp"
+            NEED_UPDATE=true
+          else
+            echo "✨ Không có thay đổi nào cần cập nhật cho config_v2.json."
+          fi
+
+          echo "need_update=$NEED_UPDATE" >> "$GITHUB_OUTPUT"
+          echo "bg_pushed=$BG_PUSHED" >> "$GITHUB_OUTPUT"
+          echo "bg_url=$BG_URL" >> "$GITHUB_OUTPUT"
+          echo "bg_sha256=$BG_SHA256" >> "$GITHUB_OUTPUT"
+          echo "bg_size=$BG_SIZE" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for legacy workflow if background.png was pushed
+        if: steps.check.outputs.need_update == 'true' && steps.check.outputs.bg_pushed == 'true'
+        run: |
+          echo "⏳ Chờ 45 giây để workflow cũ (config.json) push xong trước, tránh xung đột git push..."
+          sleep 45
+
+      - name: Warm up immutable background URL on jsDelivr
+        if: steps.check.outputs.need_update == 'true'
+        run: |
+          BG_URL="${{ steps.check.outputs.bg_url }}"
+          echo "🌐 Kiểm tra & nạp sẵn ảnh immutable lên edge jsDelivr: $BG_URL"
+          for i in 1 2 3; do
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" -I "$BG_URL")
+            echo "  Lần $i -> HTTP $CODE"
+            if [ "$CODE" = "200" ]; then
+              break
+            fi
+            sleep 10
+          done
+
+      - name: Update, Commit and Push config_v2.json
+        if: steps.check.outputs.need_update == 'true'
+        id: update
+        run: |
+          set -e
+          CFG_FILE="LauncherCustomizer/config_v2.json"
+
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Đồng bộ commit mới nhất (ví dụ commit config.json từ workflow cũ) trước khi sửa
+          git pull --rebase origin main
+
+          TIMESTAMP=$(date +%s)
+          DATE=$(TZ='Asia/Ho_Chi_Minh' date '+%d/%m/%Y %H:%M:%S')
+
+          jq \
+            --arg bg_url "${{ steps.check.outputs.bg_url }}" \
+            --arg bg_sha "${{ steps.check.outputs.bg_sha256 }}" \
+            --argjson bg_size "${{ steps.check.outputs.bg_size }}" \
+            --arg ts "$TIMESTAMP" \
+            --arg dt "$DATE" \
+            '.background_url = $bg_url
+             | .background_sha256 = $bg_sha
+             | .background_size = $bg_size
+             | .timestamp = $ts
+             | .date = $dt
+             | .configuration = ((.configuration // "") | gsub("content://tvlauncher\\.config/background/[0-9]+"; "content://tvlauncher.config/background/" + $ts))' \
+            "$CFG_FILE" > "${CFG_FILE}.tmp"
+
+          jq empty "${CFG_FILE}.tmp"
+          mv "${CFG_FILE}.tmp" "$CFG_FILE"
+
+          echo "timestamp=$TIMESTAMP" >> "$GITHUB_OUTPUT"
+          echo "✅ Đã cập nhật $CFG_FILE:"
+          cat "$CFG_FILE"
+
+          git add "$CFG_FILE"
+          if git diff --cached --quiet; then
+            echo "ℹ️ Không có thay đổi để commit."
+            exit 0
+          fi
+
+          git commit -m "Bot: Update config_v2 ($TIMESTAMP)"
+
+          # Thử push tối đa 3 lần kèm pull --rebase phòng có push song song
+          for i in 1 2 3; do
+            if git push origin main; then
+              echo "🚀 Đã push $CFG_FILE thành công."
+              break
+            fi
+            echo "⚠️ Push bị xung đột (lần $i), đang rebase lại..."
+            git pull --rebase origin main
+            if [ "$i" -eq 3 ]; then
+              echo "❌ Không thể push sau 3 lần thử."
+              exit 1
+            fi
+          done
+
+      - name: Purge jsDelivr Cache ONLY for config_v2.json
+        if: steps.check.outputs.need_update == 'true'
+        run: |
+          echo "⏳ Chờ 15 giây để GitHub đồng bộ commit config_v2.json..."
+          sleep 15
+
+          PURGE_URL="https://purge.jsdelivr.net/gh/${{ github.repository }}@main/LauncherCustomizer/config_v2.json"
+          echo "⚡ Purge jsDelivr cache: $PURGE_URL"
+          for i in 1 2; do
+            RESPONSE=$(curl -s -X GET "$PURGE_URL")
+            echo "📥 Phản hồi lần $i: $RESPONSE"
+            if echo "$RESPONSE" | grep -qi '"status":"finished"'; then
+              break
+            fi
+            sleep 10
+          done
+          echo "🎉 Hoàn thành! (Không cần purge background.png vì đã dùng URL @commit_sha bất biến)"
