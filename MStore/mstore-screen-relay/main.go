@@ -3,12 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"log"
@@ -28,7 +34,7 @@ import (
 )
 
 const (
-	relayVersion       = "2.0.0"
+	relayVersion       = "2.1.0"
 	maxMsgBytes  int64 = 2 * 1024 * 1024 // 2 MB max per WS frame
 	maxBodyBytes int64 = 4 * 1024 * 1024 // 4 MB max JSON file upload
 	writeWait          = 10 * time.Second
@@ -42,6 +48,7 @@ const (
 	mergedBundleFileName  = "_merged_bundle.json"
 	ephemeralReportTTL    = 120 * time.Second
 	ephemeralTaskTTL      = 24 * time.Hour
+	pendingTaskTTL        = 2 * time.Minute
 	minOnDemandSyncGap    = 2 * time.Second
 )
 
@@ -183,18 +190,33 @@ type ephemeralItem struct {
 	expiresAt time.Time
 }
 
+type pendingTaskItem struct {
+	TaskID    string
+	Payload   string
+	Sig       string
+	ExpiresAt time.Time
+}
+
 type BackupStore struct {
-	mu            sync.RWMutex
-	backupDir     string
-	cfWorkerURL   string
-	adminSecret   string
-	hmacSecret    string
-	httpClient    *http.Client
+	mu          sync.RWMutex
+	backupDir   string
+	cfWorkerURL string
+	adminSecret string
+	hmacSecret  string
+	httpClient  *http.Client
+
+	fcmProjectID   string
+	fcmClientEmail string
+	fcmPrivateKey  *rsa.PrivateKey
+	oauthMu        sync.Mutex
+	oauthToken     string
+	oauthExp       time.Time
 
 	files           map[string][]byte
 	mergedBundle    []byte
 	reports         map[string]ephemeralItem
 	tasks           map[string]ephemeralItem
+	pendingTasks    map[string][]pendingTaskItem
 	lastSyncAt      time.Time
 	lastSyncTrigger string
 	lastSyncStatus  string
@@ -202,6 +224,21 @@ type BackupStore struct {
 
 	syncMu       sync.Mutex
 	lastManualAt time.Time
+}
+
+func parseRSAPrivateKey(pemRaw string) (*rsa.PrivateKey, error) {
+	normalized := strings.ReplaceAll(strings.TrimSpace(pemRaw), `\n`, "\n")
+	block, _ := pem.Decode([]byte(normalized))
+	if block == nil {
+		return nil, fmt.Errorf("invalid PEM block")
+	}
+	if k, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		if rsaKey, ok := k.(*rsa.PrivateKey); ok {
+			return rsaKey, nil
+		}
+		return nil, fmt.Errorf("PKCS8 key is not RSA")
+	}
+	return x509.ParsePKCS1PrivateKey(block.Bytes)
 }
 
 func newBackupStore(backupDir, cfWorkerURL, adminSecret, hmacSecret string) *BackupStore {
@@ -219,12 +256,238 @@ func newBackupStore(backupDir, cfWorkerURL, adminSecret, hmacSecret string) *Bac
 		httpClient: &http.Client{
 			Timeout: 12 * time.Second,
 		},
-		files:   make(map[string][]byte),
-		reports: make(map[string]ephemeralItem),
-		tasks:   make(map[string]ephemeralItem),
+		files:        make(map[string][]byte),
+		reports:      make(map[string]ephemeralItem),
+		tasks:        make(map[string]ephemeralItem),
+		pendingTasks: make(map[string][]pendingTaskItem),
 	}
+	bs.loadFcmCredentials()
 	bs.loadFromDisk()
 	return bs
+}
+
+func (b *BackupStore) loadFcmCredentials() {
+	projID := strings.TrimSpace(os.Getenv("FCM_PROJECT_ID"))
+	email := strings.TrimSpace(os.Getenv("FCM_CLIENT_EMAIL"))
+	privRaw := strings.TrimSpace(os.Getenv("FCM_PRIVATE_KEY"))
+
+	saPath := strings.TrimSpace(os.Getenv("FCM_SERVICE_ACCOUNT_FILE"))
+	if saPath == "" {
+		defaultSa := "/etc/mstore-screen-relay/firebase-service-account.json"
+		if _, err := os.Stat(defaultSa); err == nil {
+			saPath = defaultSa
+		}
+	}
+	if saPath != "" && (projID == "" || email == "" || privRaw == "") {
+		if raw, err := os.ReadFile(saPath); err == nil {
+			var sa struct {
+				ProjectID   string `json:"project_id"`
+				ClientEmail string `json:"client_email"`
+				PrivateKey  string `json:"private_key"`
+			}
+			if err := json.Unmarshal(raw, &sa); err == nil {
+				if projID == "" {
+					projID = strings.TrimSpace(sa.ProjectID)
+				}
+				if email == "" {
+					email = strings.TrimSpace(sa.ClientEmail)
+				}
+				if privRaw == "" {
+					privRaw = strings.TrimSpace(sa.PrivateKey)
+				}
+			} else {
+				log.Printf("[fcm] lỗi đọc file service account %s: %v", saPath, err)
+			}
+		}
+	}
+
+	if projID == "" || email == "" || privRaw == "" {
+		return
+	}
+	rsaKey, err := parseRSAPrivateKey(privRaw)
+	if err != nil {
+		log.Printf("[fcm] khóa FCM_PRIVATE_KEY không hợp lệ: %v", err)
+		return
+	}
+	b.fcmProjectID = projID
+	b.fcmClientEmail = email
+	b.fcmPrivateKey = rsaKey
+	log.Printf("[fcm] đã nạp Firebase Service Account (project=%s)", projID)
+}
+
+func (b *BackupStore) fcmReady() bool {
+	return b.fcmProjectID != "" && b.fcmClientEmail != "" && b.fcmPrivateKey != nil
+}
+
+func (b *BackupStore) getGoogleAccessToken() (string, error) {
+	b.oauthMu.Lock()
+	defer b.oauthMu.Unlock()
+
+	if b.oauthToken != "" && time.Now().Before(b.oauthExp) {
+		return b.oauthToken, nil
+	}
+	if !b.fcmReady() {
+		return "", fmt.Errorf("FCM credentials not configured")
+	}
+
+	now := time.Now().Unix()
+	hdrBytes, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
+	claimBytes, _ := json.Marshal(map[string]any{
+		"iss":   b.fcmClientEmail,
+		"scope": "https://www.googleapis.com/auth/firebase.messaging",
+		"aud":   "https://oauth2.googleapis.com/token",
+		"iat":   now,
+		"exp":   now + 3600,
+	})
+	unsigned := base64.RawURLEncoding.EncodeToString(hdrBytes) + "." + base64.RawURLEncoding.EncodeToString(claimBytes)
+	digest := sha256.Sum256([]byte(unsigned))
+	sigBytes, err := rsa.SignPKCS1v15(rand.Reader, b.fcmPrivateKey, crypto.SHA256, digest[:])
+	if err != nil {
+		return "", fmt.Errorf("JWT sign error: %w", err)
+	}
+	jwtStr := unsigned + "." + base64.RawURLEncoding.EncodeToString(sigBytes)
+
+	form := url.Values{}
+	form.Set("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
+	form.Set("assertion", jwtStr)
+
+	req, err := http.NewRequest(http.MethodPost, "https://oauth2.googleapis.com/token", strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	respRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	var parsed struct {
+		AccessToken string `json:"access_token"`
+		Error       string `json:"error"`
+	}
+	_ = json.Unmarshal(respRaw, &parsed)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || parsed.AccessToken == "" {
+		return "", fmt.Errorf("OAuth2 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respRaw)))
+	}
+
+	b.oauthToken = parsed.AccessToken
+	b.oauthExp = time.Now().Add(50 * time.Minute)
+	return b.oauthToken, nil
+}
+
+func (b *BackupStore) sendFcmTopicMessage(topic string, dataMap map[string]string, ttlSec int) (map[string]any, int, error) {
+	accessToken, err := b.getGoogleAccessToken()
+	if err != nil {
+		return nil, http.StatusServiceUnavailable, err
+	}
+	fcmURL := fmt.Sprintf("https://fcm.googleapis.com/v1/projects/%s/messages:send", b.fcmProjectID)
+	payloadObj := map[string]any{
+		"message": map[string]any{
+			"topic": topic,
+			"android": map[string]any{
+				"priority": "HIGH",
+				"ttl":      fmt.Sprintf("%ds", ttlSec),
+			},
+			"data": dataMap,
+		},
+	}
+	bodyBytes, _ := json.Marshal(payloadObj)
+	req, err := http.NewRequest(http.MethodPost, fcmURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	defer resp.Body.Close()
+
+	respRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, resp.StatusCode, fmt.Errorf("FCM HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respRaw)))
+	}
+	var out map[string]any
+	_ = json.Unmarshal(respRaw, &out)
+	return out, resp.StatusCode, nil
+}
+
+func generateTaskID() string {
+	now := time.Now().UTC()
+	var rb [3]byte
+	_, _ = rand.Read(rb[:])
+	suffix := hex.EncodeToString(rb[:])[:4]
+	return fmt.Sprintf("%04d%02d%02d_%02d%02d%02d_%s",
+		now.Year(), int(now.Month()), now.Day(), now.Hour(), now.Minute(), now.Second(), suffix)
+}
+
+func (b *BackupStore) appendRemoteHistoryAndSyncCF(taskObj map[string]any) {
+	b.mu.Lock()
+	var doc struct {
+		Tasks []map[string]any `json:"tasks"`
+	}
+	if raw, ok := b.files["remote_devices.json"]; ok && len(raw) > 0 {
+		_ = json.Unmarshal(raw, &doc)
+	}
+	savedEntry := map[string]any{
+		"taskId":      taskObj["taskId"],
+		"deviceId":    taskObj["deviceId"],
+		"action":      taskObj["action"],
+		"packageName": taskObj["packageName"],
+		"downloadUrl": taskObj["downloadUrl"],
+		"sha256":      taskObj["sha256"],
+		"autoOpen":    taskObj["autoOpen"],
+		"note":        taskObj["note"],
+		"createdAt":   taskObj["createdAt"],
+	}
+	if apps, ok := taskObj["apps"].([]map[string]any); ok && len(apps) > 0 {
+		savedEntry["appsCount"] = len(apps)
+	}
+	newID := fmt.Sprint(savedEntry["taskId"])
+	filtered := make([]map[string]any, 0, len(doc.Tasks)+1)
+	filtered = append(filtered, savedEntry)
+	for _, t := range doc.Tasks {
+		if t != nil && fmt.Sprint(t["taskId"]) != newID {
+			filtered = append(filtered, t)
+		}
+	}
+	if len(filtered) > 100 {
+		filtered = filtered[:100]
+	}
+	doc.Tasks = filtered
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err == nil {
+		b.files["remote_devices.json"] = encoded
+	}
+	cfURL := b.cfWorkerURL
+	adminSec := b.adminSecret
+	b.mu.Unlock()
+
+	if err == nil {
+		_ = writeFileAtomic(b.backupDir, "remote_devices.json", encoded)
+		// Đồng bộ ngầm lịch sử remote_devices.json lên Cloudflare (nếu Cloudflare sẵn sàng)
+		if cfURL != "" && adminSec != "" {
+			go func(payload []byte) {
+				req, reqErr := http.NewRequest(http.MethodPut, cfURL+"/api/file?name=remote_devices.json", bytes.NewReader(payload))
+				if reqErr != nil {
+					return
+				}
+				req.Header.Set("Content-Type", "application/json; charset=utf-8")
+				req.Header.Set("X-Admin-Secret", adminSec)
+				req.Header.Set("User-Agent", "MStoreLinuxPushSync/2.1")
+				resp, doErr := b.httpClient.Do(req)
+				if doErr == nil && resp != nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+				}
+			}(append([]byte(nil), encoded...))
+		}
+	}
 }
 
 func (b *BackupStore) isAuthorized(r *http.Request) bool {
@@ -470,6 +733,19 @@ func (b *BackupStore) cleanupEphemeral() {
 			delete(b.tasks, k)
 		}
 	}
+	for devID, items := range b.pendingTasks {
+		kept := items[:0]
+		for _, it := range items {
+			if now.Before(it.ExpiresAt) {
+				kept = append(kept, it)
+			}
+		}
+		if len(kept) == 0 {
+			delete(b.pendingTasks, devID)
+		} else {
+			b.pendingTasks[devID] = kept
+		}
+	}
 }
 
 func (b *BackupStore) statusSnapshot() map[string]any {
@@ -482,6 +758,7 @@ func (b *BackupStore) statusSnapshot() map[string]any {
 	return map[string]any{
 		"backupReady":     len(b.mergedBundle) > 0,
 		"backupFiles":     len(b.files),
+		"fcmReady":        b.fcmReady(),
 		"lastSyncAt":      lastAt,
 		"lastSyncTrigger": b.lastSyncTrigger,
 		"lastSyncStatus":  b.lastSyncStatus,
@@ -964,6 +1241,268 @@ func (b *BackupStore) handleTask(w http.ResponseWriter, r *http.Request) {
 	writeRawJSON(w, http.StatusOK, item.data, "no-store", false)
 }
 
+func (b *BackupStore) handlePush(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodOptions {
+		setCorsHeaders(w)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method Not Allowed"})
+		return
+	}
+	if !b.isAuthorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+		return
+	}
+	if !b.fcmReady() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "FCM chưa được cấu hình trên Box Linux (cần FCM_SERVICE_ACCOUNT_FILE hoặc FCM_PROJECT_ID/FCM_CLIENT_EMAIL/FCM_PRIVATE_KEY)",
+		})
+		return
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 262144))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Failed to read body"})
+		return
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rawBody, &payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON"})
+		return
+	}
+
+	strVal := func(k string) string {
+		if v, ok := payload[k]; ok && v != nil {
+			return strings.TrimSpace(fmt.Sprint(v))
+		}
+		return ""
+	}
+	boolVal := func(k string, defVal bool) bool {
+		if v, ok := payload[k]; ok && v != nil {
+			if bv, isBool := v.(bool); isBool {
+				return bv
+			}
+		}
+		return defVal
+	}
+
+	deviceID := strVal("deviceId")
+	action := strings.ToLower(strVal("action"))
+	allowed := map[string]bool{
+		"install": true, "install_batch": true, "uninstall": true, "sync_config": true,
+		"ping": true, "list_apps": true, "device_info": true, "open_app": true,
+		"set_app_enabled": true, "clear_app_data": true, "reboot_device": true,
+		"factory_reset": true, "lock_device": true, "show_toast": true, "exec_shell": true,
+	}
+	if deviceID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Missing deviceId"})
+		return
+	}
+	if !allowed[action] {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid action: " + action})
+		return
+	}
+
+	isAll := deviceID == "*" || strings.EqualFold(deviceID, "ALL")
+	wantReport := !isAll && boolVal("wantReport", true)
+	taskID := cleanID(strVal("taskId"))
+	if taskID == "" {
+		taskID = generateTaskID()
+	}
+	createdAtVn := formatVnDateTime(time.Now())
+
+	taskObj := map[string]any{
+		"taskId":      taskID,
+		"deviceId":    deviceID,
+		"action":      action,
+		"packageName": strVal("packageName"),
+		"downloadUrl": strVal("downloadUrl"),
+		"sha256":      strVal("sha256"),
+		"autoOpen":    boolVal("autoOpen", false),
+		"wantReport":  wantReport,
+		"note":        strVal("note"),
+		"createdAt":   createdAtVn,
+	}
+	if wantReport {
+		taskObj["reportTarget"] = "linux"
+	}
+
+	if action == "install_batch" {
+		rawApps, _ := payload["apps"].([]any)
+		var normalized []map[string]any
+		var pkgs []string
+		for _, item := range rawApps {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			dlURL := strings.TrimSpace(fmt.Sprint(m["downloadUrl"]))
+			if dlURL == "" || dlURL == "<nil>" {
+				continue
+			}
+			pkg := strings.TrimSpace(fmt.Sprint(m["packageName"]))
+			if pkg == "<nil>" {
+				pkg = ""
+			}
+			name := strings.TrimSpace(fmt.Sprint(m["name"]))
+			if name == "<nil>" {
+				name = ""
+			}
+			sha := strings.TrimSpace(fmt.Sprint(m["sha256"]))
+			if sha == "<nil>" {
+				sha = ""
+			}
+			normalized = append(normalized, map[string]any{
+				"name":        name,
+				"packageName": pkg,
+				"downloadUrl": dlURL,
+				"sha256":      sha,
+			})
+			if pkg != "" {
+				pkgs = append(pkgs, pkg)
+			}
+		}
+		if len(normalized) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Missing apps list for install_batch"})
+			return
+		}
+		taskObj["apps"] = normalized
+		taskObj["packageName"] = strings.Join(pkgs, ", ")
+		taskObj["downloadUrl"] = ""
+		taskObj["sha256"] = ""
+		taskObj["autoOpen"] = false
+	}
+
+	switch action {
+	case "list_apps":
+		flt := strings.ToLower(strVal("filter"))
+		if flt == "" {
+			flt = "user"
+		}
+		taskObj["filter"] = flt
+	case "set_app_enabled":
+		taskObj["enabled"] = boolVal("enabled", true)
+	case "clear_app_data":
+		md := strings.ToLower(strVal("mode"))
+		if md == "" {
+			md = "all"
+		}
+		taskObj["mode"] = md
+	case "lock_device":
+		taskObj["locked"] = boolVal("locked", true)
+		imgSrc := strings.ToLower(strVal("imageSource"))
+		if imgSrc != "url" {
+			imgSrc = "local"
+		}
+		taskObj["imageSource"] = imgSrc
+		if imgSrc == "url" {
+			imgURL := strVal("imageUrl")
+			if len(imgURL) > 512 {
+				imgURL = imgURL[:512]
+			}
+			if imgURL != "" {
+				taskObj["imageUrl"] = imgURL
+			}
+		}
+	case "show_toast":
+		taskObj["message"] = strVal("message")
+	case "exec_shell":
+		taskObj["command"] = strVal("command")
+	case "sync_config":
+		if noUpdObj, ok := payload["no_auto_update_app"].(map[string]any); ok {
+			taskObj["no_auto_update_app"] = noUpdObj
+		} else if noUpdRaw, ok := b.getFile("no_auto_update_app.json"); ok {
+			var parsed map[string]any
+			if json.Unmarshal(noUpdRaw, &parsed) == nil {
+				if inner, hasInner := parsed["no_auto_update_app"]; hasInner {
+					taskObj["no_auto_update_app"] = inner
+				} else {
+					taskObj["no_auto_update_app"] = parsed
+				}
+			}
+		}
+	}
+
+	if (action == "install" || action == "install_batch" || action == "uninstall") && boolVal("persistTask", true) {
+		b.appendRemoteHistoryAndSyncCF(taskObj)
+	}
+
+	taskBytes, err := json.Marshal(taskObj)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to encode task"})
+		return
+	}
+	taskJSONStr := string(taskBytes)
+	topic := "device_" + deviceID
+	if isAll {
+		topic = "device_all"
+	}
+
+	fcmData := map[string]string{}
+	inlineMode := true
+	sig := ""
+	if len(taskJSONStr) <= 3400 {
+		sig = computeHmacSha256Hex(b.hmacSecret, taskJSONStr)
+		fcmData["taskId"] = taskID
+		fcmData["payload"] = taskJSONStr
+		fcmData["sig"] = sig
+	} else {
+		inlineMode = false
+		b.mu.Lock()
+		b.tasks[taskID] = ephemeralItem{data: taskBytes, expiresAt: time.Now().Add(ephemeralTaskTTL)}
+		b.mu.Unlock()
+		fcmData["taskId"] = taskID
+	}
+
+	isLiveCmd := action == "exec_shell" && strings.HasPrefix(strVal("command"), "__mstore_screen_")
+	ttlSec := 86400
+	if isLiveCmd {
+		ttlSec = 60
+	}
+
+	fcmResp, fcmStatus, err := b.sendFcmTopicMessage(topic, fcmData, ttlSec)
+	if err != nil {
+		log.Printf("[fcm-push] error topic=%s action=%s err=%v", topic, action, err)
+		if fcmStatus == http.StatusTooManyRequests {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+
+	// Lưu tạm 2 phút trong RAM cho thiết bị chưa có FCM token kéo qua GET /api/pending (0 ghi eMMC)
+	if !isAll && len(taskJSONStr) <= 8000 {
+		if sig == "" {
+			sig = computeHmacSha256Hex(b.hmacSecret, taskJSONStr)
+		}
+		b.mu.Lock()
+		b.pendingTasks[deviceID] = append(b.pendingTasks[deviceID], pendingTaskItem{
+			TaskID:    taskID,
+			Payload:   taskJSONStr,
+			Sig:       sig,
+			ExpiresAt: time.Now().Add(pendingTaskTTL),
+		})
+		if len(b.pendingTasks[deviceID]) > 15 {
+			b.pendingTasks[deviceID] = b.pendingTasks[deviceID][len(b.pendingTasks[deviceID])-15:]
+		}
+		b.mu.Unlock()
+	}
+
+	log.Printf("[fcm-push] ok topic=%s action=%s taskId=%s inline=%v", topic, action, taskID, inlineMode)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"taskId":         taskID,
+		"topic":          topic,
+		"inlineZeroRead": inlineMode,
+		"wantReport":     wantReport,
+		"fcm":            fcmResp,
+		"via":            "linux",
+	})
+}
+
 func (b *BackupStore) handlePending(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		setCorsHeaders(w)
@@ -974,7 +1513,28 @@ func (b *BackupStore) handlePending(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method Not Allowed"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tasks": []any{}})
+	deviceID := cleanID(r.URL.Query().Get("deviceId"))
+	if len(deviceID) < 4 || len(deviceID) > 32 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid deviceId"})
+		return
+	}
+	now := time.Now()
+	b.mu.Lock()
+	rawList := b.pendingTasks[deviceID]
+	delete(b.pendingTasks, deviceID)
+	b.mu.Unlock()
+
+	tasks := make([]map[string]any, 0, len(rawList))
+	for _, it := range rawList {
+		if now.Before(it.ExpiresAt) {
+			tasks = append(tasks, map[string]any{
+				"taskId":  it.TaskID,
+				"payload": it.Payload,
+				"sig":     it.Sig,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tasks": tasks})
 }
 
 // ==================== WEBSOCKET RELAY HUB ====================
@@ -1516,6 +2076,7 @@ func main() {
 	mux.HandleFunc("/api/mirror", backup.handleApiFile)
 	mux.HandleFunc("/api/rebuild", backup.handleRebuild)
 	mux.HandleFunc("/api/sync-from-cf", backup.handleSyncFromCF)
+	mux.HandleFunc("/api/push", backup.handlePush)
 	mux.HandleFunc("/api/support", backup.handleSupport)
 	mux.HandleFunc("/api/report", backup.handleReport)
 	mux.HandleFunc("/api/task", backup.handleTask)
@@ -1544,8 +2105,8 @@ func main() {
 		if useTLS {
 			scheme = "https/wss"
 		}
-		log.Printf("[mstore-screen-relay] v%s listening on :%s (%s, maxRooms=%d, maxSession=%dm, secretRequired=%v, backupSync=%v)",
-			relayVersion, port, scheme, maxRooms, maxSessionMin, relaySecret != "", cfWorkerURL != "" && adminSecret != "")
+		log.Printf("[mstore-screen-relay] v%s listening on :%s (%s, maxRooms=%d, maxSession=%dm, secretRequired=%v, backupSync=%v, fcmReady=%v)",
+			relayVersion, port, scheme, maxRooms, maxSessionMin, relaySecret != "", cfWorkerURL != "" && adminSecret != "", backup.fcmReady())
 		var err error
 		if useTLS {
 			err = srv.ListenAndServeTLS("", "")
