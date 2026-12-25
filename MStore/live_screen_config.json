@@ -9,13 +9,13 @@
   "presets": [
     {
       "id": "h264_544p",
-      "label": "H.264 (Mượt 544p • 15 FPS)",
+      "label": "H.264 (Mượt 544p • 24 FPS)",
       "mobileLabel": "H264 544p",
       "codec": "h264",
       "width": 960,
       "height": 544,
-      "fps": 15,
-      "bitrateKbps": 500,
+      "fps": 24,
+      "bitrateKbps": 750,
       "jpegQuality": 55
     },
     {
