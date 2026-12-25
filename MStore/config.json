@@ -120,13 +120,13 @@
             "name": "FPTPlay",
             "category": "Truyền hình",
             "iconUrl": "https://lh3.googleusercontent.com/d/1vmuSa3KvAKxcvlGpxQiaCnNNsCfaIscC",
-            "version": "7.34.13",
-            "versionCode": 1,
+            "version": "7.35.12",
+            "versionCode": 4401,
             "isActived": true,
-            "downloadUrl": "https://github.com/lockerzlong/androidtv_ltl/releases/download/mstore/FPTPlay.apk+",
+            "downloadUrl": "https://github.com/lockerzlong/androidtv_ltl/releases/download/mstore/FPTPlay.apk%2B",
             "description": "Ứng dụng xem truyền hình trực tuyến chính thức của Đài Truyền hình Việt Nam.",
             "bannerUrl": "https://lh3.googleusercontent.com/d/1df9mNRKOlE-uN-o7RotqrJ_8z-1xZE9i",
-            "sha256": "ac57bde7996fb946511591341e3dd43ba883a3ba7ba1cc58a499b6a4b2f6129c"
+            "sha256": "317130c540d4470a20a8085f7f72036970c9a26f8707ef8c2466ec1d5d9198bc"
         },
         {
             "id": "MyTV",
