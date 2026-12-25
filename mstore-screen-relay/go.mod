@@ -1,4 +1,4 @@
-module mstore-screen-relay
+module github.com/lockerzlong/mstore-screen-relay
 
 go 1.22
 
