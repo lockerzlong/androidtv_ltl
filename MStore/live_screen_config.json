@@ -9,24 +9,24 @@
   "presets": [
     {
       "id": "h264_544p",
-      "label": "H.264 (Mượt 544p • 24 FPS)",
+      "label": "H.264 (Mượt 544p • 30 FPS)",
       "mobileLabel": "H264 544p",
       "codec": "h264",
       "width": 960,
       "height": 544,
-      "fps": 24,
-      "bitrateKbps": 750,
+      "fps": 30,
+      "bitrateKbps": 950,
       "jpegQuality": 55
     },
     {
       "id": "h264_360p",
-      "label": "H.264 (Siêu nhanh 360p • 20 FPS)",
+      "label": "H.264 (Siêu nhanh 360p • 24 FPS)",
       "mobileLabel": "H264 360p",
       "codec": "h264",
       "width": 640,
       "height": 368,
-      "fps": 20,
-      "bitrateKbps": 320,
+      "fps": 24,
+      "bitrateKbps": 400,
       "jpegQuality": 45
     },
     {
