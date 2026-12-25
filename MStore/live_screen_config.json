@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "relayUrl": "wss://androidtvltl-au414lv2.back4.app/ws",
+  "relaySecret": "",
+  "defaultPreset": "h264_544p",
+  "defaultJpegPreset": "jpeg_504p",
+  "maxMinutes": 15,
+  "pingIntervalSec": 15,
+  "presets": [
+    {
+      "id": "h264_544p",
+      "label": "H.264 (Mượt 544p • 15 FPS)",
+      "mobileLabel": "H264 544p",
+      "codec": "h264",
+      "width": 960,
+      "height": 544,
+      "fps": 15,
+      "bitrateKbps": 500,
+      "jpegQuality": 55
+    },
+    {
+      "id": "h264_360p",
+      "label": "H.264 (Siêu nhanh 360p • 20 FPS)",
+      "mobileLabel": "H264 360p",
+      "codec": "h264",
+      "width": 640,
+      "height": 368,
+      "fps": 20,
+      "bitrateKbps": 320,
+      "jpegQuality": 45
+    },
+    {
+      "id": "jpeg_504p",
+      "label": "JPEG (Cân bằng 504p • 8 FPS)",
+      "mobileLabel": "JPEG 504p",
+      "codec": "jpeg",
+      "width": 896,
+      "height": 504,
+      "fps": 8,
+      "bitrateKbps": 450,
+      "jpegQuality": 55
+    },
+    {
+      "id": "jpeg_360p",
+      "label": "JPEG (Siêu nhanh 360p • 15 FPS)",
+      "mobileLabel": "JPEG 360p",
+      "codec": "jpeg",
+      "width": 640,
+      "height": 360,
+      "fps": 15,
+      "bitrateKbps": 350,
+      "jpegQuality": 42
+    },
+    {
+      "id": "jpeg_720p",
+      "label": "JPEG (Nét 720p • 5 FPS)",
+      "mobileLabel": "JPEG 720p",
+      "codec": "jpeg",
+      "width": 1280,
+      "height": 720,
+      "fps": 5,
+      "bitrateKbps": 500,
+      "jpegQuality": 60
+    }
+  ]
+}
