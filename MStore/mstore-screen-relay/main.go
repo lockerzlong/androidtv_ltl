@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -445,6 +446,76 @@ func envInt(key string, fallback int) int {
 	return v
 }
 
+type certReloader struct {
+	certFile  string
+	keyFile   string
+	mu        sync.RWMutex
+	cert      *tls.Certificate
+	certMtime time.Time
+	keyMtime  time.Time
+	lastCheck time.Time
+}
+
+func newCertReloader(certFile, keyFile string) (*certReloader, error) {
+	r := &certReloader{certFile: certFile, keyFile: keyFile}
+	if err := r.reloadIfNeeded(true); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *certReloader) reloadIfNeeded(force bool) error {
+	now := time.Now()
+	if !force {
+		r.mu.RLock()
+		recent := now.Sub(r.lastCheck) < 30*time.Second
+		r.mu.RUnlock()
+		if recent {
+			return nil
+		}
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !force && now.Sub(r.lastCheck) < 30*time.Second {
+		return nil
+	}
+	r.lastCheck = now
+
+	ci, err := os.Stat(r.certFile)
+	if err != nil {
+		return err
+	}
+	ki, err := os.Stat(r.keyFile)
+	if err != nil {
+		return err
+	}
+	if !force && r.cert != nil && ci.ModTime().Equal(r.certMtime) && ki.ModTime().Equal(r.keyMtime) {
+		return nil
+	}
+
+	pair, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	if err != nil {
+		return err
+	}
+	r.cert = &pair
+	r.certMtime = ci.ModTime()
+	r.keyMtime = ki.ModTime()
+	if !force {
+		log.Printf("[mstore-screen-relay] reloaded TLS certificate from %s", r.certFile)
+	}
+	return nil
+}
+
+func (r *certReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if err := r.reloadIfNeeded(false); err != nil {
+		log.Printf("[mstore-screen-relay] TLS cert reload warning: %v", err)
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.cert, nil
+}
+
 func main() {
 	port := strings.TrimSpace(os.Getenv("PORT"))
 	if port == "" {
@@ -453,6 +524,8 @@ func main() {
 	maxRooms := envInt("MAX_ROOMS", 32)
 	maxSessionMin := envInt("MAX_SESSION_MIN", 30)
 	relaySecret := strings.TrimSpace(os.Getenv("RELAY_SECRET"))
+	tlsCertFile := strings.TrimSpace(os.Getenv("TLS_CERT_FILE"))
+	tlsKeyFile := strings.TrimSpace(os.Getenv("TLS_KEY_FILE"))
 
 	hub := newHub(maxRooms, time.Duration(maxSessionMin)*time.Minute, relaySecret)
 	stopJanitor := make(chan struct{})
@@ -469,10 +542,32 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	useTLS := tlsCertFile != "" && tlsKeyFile != ""
+	if useTLS {
+		reloader, err := newCertReloader(tlsCertFile, tlsKeyFile)
+		if err != nil {
+			log.Fatalf("failed to load TLS certificate: %v", err)
+		}
+		srv.TLSConfig = &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			GetCertificate: reloader.GetCertificate,
+		}
+	}
+
 	go func() {
-		log.Printf("[mstore-screen-relay] v%s listening on :%s (maxRooms=%d, maxSession=%dm, secretRequired=%v)",
-			relayVersion, port, maxRooms, maxSessionMin, relaySecret != "")
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		scheme := "http/ws"
+		if useTLS {
+			scheme = "https/wss"
+		}
+		log.Printf("[mstore-screen-relay] v%s listening on :%s (%s, maxRooms=%d, maxSession=%dm, secretRequired=%v)",
+			relayVersion, port, scheme, maxRooms, maxSessionMin, relaySecret != "")
+		var err error
+		if useTLS {
+			err = srv.ListenAndServeTLS("", "")
+		} else {
+			err = srv.ListenAndServe()
+		}
+		if err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}
 	}()

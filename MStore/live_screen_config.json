@@ -1,7 +1,7 @@
 {
   "version": 1,
-  "relayUrl": "wss://androidtvltl-r1u1jkmz.back4.app/ws",
-  "relaySecret": "",
+  "relayUrl": "wss://mstore-ltl.duckdns.org:8080/ws",
+  "relaySecret": "6b4745bfdce445d525102b0d",
   "defaultPreset": "h264_544p",
   "defaultJpegPreset": "jpeg_504p",
   "maxMinutes": 15,
