@@ -73,20 +73,6 @@
             "sha256": "d92d667768ca5a7cffaed0a450734f7ee0fd12457ba628a6b6c64aff32c83faa"
         },
         {
-            "id": "QUANGTV",
-            "packageName": "com.anhbaotv.app",
-            "name": "QUANGTV",
-            "category": "Truyền hình",
-            "iconUrl": "https://raw.githubusercontent.com/anhbaotv/Store-Anh/main/QUANGTV/QUANTV.jpg",
-            "version": "520921",
-            "versionCode": 1,
-            "isActived": true,
-            "downloadUrl": "https://github.com/lockerzlong/androidtv_ltl/releases/download/mstore/QUANGTV.apk",
-            "description": "Truyền hình IPTV",
-            "bannerUrl": "https://raw.githubusercontent.com/anhbaotv/Store-Anh/main/QUANGTV/QUANTV.jpg",
-            "sha256": "b4ee83e6541d8bc99a1e536e623c9a684e4ec346f0cea666ef206809c67e7166"
-        },
-        {
             "id": "TV360",
             "packageName": "com.viettel.tv360.tv",
             "name": "TV360",
@@ -695,34 +681,31 @@
     "no_auto_update_app": {
         "active": true,
         "help_device": [
-        {
-            "deviceId": "CY1GQHF1",
-            "note": "Mo cap nhat Katniss + Remote",
-            "packages": [
-                "com.google.android.katniss",
-                "com.google.android.tv.remote.service"
-            ]
-        },
-        {
-            "deviceId": "AB12CD34",
-            "note": "Mo chan toan bo",
-            "packages": ["*"]
-        },
-        {
-            "deviceId": "ABCXYZ",
-            "note": "Chan toan bo",
-            "packages": []
-        }
-    ],
+            {
+                "deviceId": "CY1GQHF1",
+                "note": "Mo cap nhat Katniss + Remote",
+                "packages": [
+                    "com.google.android.katniss",
+                    "com.google.android.tv.remote.service"
+                ]
+            },
+            {
+                "deviceId": "AB12CD34",
+                "note": "Mo chan toan bo",
+                "packages": [
+                    "*"
+                ]
+            },
+            {
+                "deviceId": "ABCXYZ",
+                "note": "Chan toan bo",
+                "packages": []
+            }
+        ],
         "applications": [
             {
                 "packageName": "com.google.android.katniss",
                 "versionCode": 7200019,
-                "status": true
-            },
-            {
-                "packageName": "com.google.android.tvlauncher",
-                "versionCode": 1010807100,
                 "status": true
             },
             {
@@ -738,6 +721,41 @@
             {
                 "packageName": "com.google.android.tvrecommendations",
                 "versionCode": 1010907001,
+                "status": true
+            },
+            {
+                "packageName": "com.google.android.webview",
+                "versionCode": 694312130,
+                "status": true
+            },
+            {
+                "packageName": "com.android.vending",
+                "versionCode": 84501918,
+                "status": true
+            },
+            {
+                "packageName": "com.google.android.gms",
+                "versionCode": 245034118,
+                "status": true
+            },
+            {
+                "packageName": "com.google.android.inputmethod.latin",
+                "versionCode": 148255165,
+                "status": true
+            },
+            {
+                "packageName": "com.google.android.apps.mediashell",
+                "versionCode": 446070212,
+                "status": true
+            },
+            {
+                "packageName": "com.google.android.tts",
+                "versionCode": 210541343,
+                "status": true
+            },
+            {
+                "packageName": "com.google.android.backdrop",
+                "versionCode": 1007000,
                 "status": true
             }
         ]
