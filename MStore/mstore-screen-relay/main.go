@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	relayVersion       = "2.1.1"
+	relayVersion       = "2.1.2"
 	maxMsgBytes  int64 = 2 * 1024 * 1024 // 2 MB max per WS frame
 	maxBodyBytes int64 = 4 * 1024 * 1024 // 4 MB max JSON file upload
 	writeWait          = 10 * time.Second
@@ -1313,6 +1313,7 @@ func (b *BackupStore) handlePush(w http.ResponseWriter, r *http.Request) {
 		"ping": true, "list_apps": true, "device_info": true, "open_app": true,
 		"set_app_enabled": true, "clear_app_data": true, "reboot_device": true,
 		"factory_reset": true, "lock_device": true, "show_toast": true, "exec_shell": true,
+		"list_accessibility": true, "set_accessibility_enabled": true,
 	}
 	if deviceID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Missing deviceId"})
@@ -1401,6 +1402,9 @@ func (b *BackupStore) handlePush(w http.ResponseWriter, r *http.Request) {
 		}
 		taskObj["filter"] = flt
 	case "set_app_enabled":
+		taskObj["enabled"] = boolVal("enabled", true)
+	case "set_accessibility_enabled":
+		taskObj["component"] = strVal("component")
 		taskObj["enabled"] = boolVal("enabled", true)
 	case "clear_app_data":
 		md := strings.ToLower(strVal("mode"))
