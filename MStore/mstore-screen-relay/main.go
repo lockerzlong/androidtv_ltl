@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	relayVersion       = "2.1.0"
+	relayVersion       = "2.1.1"
 	maxMsgBytes  int64 = 2 * 1024 * 1024 // 2 MB max per WS frame
 	maxBodyBytes int64 = 4 * 1024 * 1024 // 4 MB max JSON file upload
 	writeWait          = 10 * time.Second
@@ -419,11 +419,22 @@ func (b *BackupStore) sendFcmTopicMessage(topic string, dataMap map[string]strin
 
 func generateTaskID() string {
 	now := time.Now().UTC()
-	var rb [3]byte
+	var rb [2]byte
 	_, _ = rand.Read(rb[:])
-	suffix := hex.EncodeToString(rb[:])[:4]
+	// Hậu tố "lx" giúp TV Box mới nhận biết lệnh xuất phát từ Box Linux để gọi thẳng GET /api/task trên Box Linux (0 lượt Cloudflare)
+	suffix := "lx" + hex.EncodeToString(rb[:])
 	return fmt.Sprintf("%04d%02d%02d_%02d%02d%02d_%s",
 		now.Year(), int(now.Month()), now.Day(), now.Hour(), now.Minute(), now.Second(), suffix)
+}
+
+func marshalNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\r\n"), nil
 }
 
 func (b *BackupStore) appendRemoteHistoryAndSyncCF(taskObj map[string]any) {
@@ -484,6 +495,9 @@ func (b *BackupStore) appendRemoteHistoryAndSyncCF(taskObj map[string]any) {
 				if doErr == nil && resp != nil {
 					_, _ = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()
+					log.Printf("[Box Linux -> Cloudflare] synced remote_devices.json -> HTTP %d", resp.StatusCode)
+				} else if doErr != nil {
+					log.Printf("[Box Linux -> Cloudflare] sync remote_devices.json lỗi: %v", doErr)
 				}
 			}(append([]byte(nil), encoded...))
 		}
@@ -1181,6 +1195,8 @@ func (b *BackupStore) handleReport(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		b.reports[key] = ephemeralItem{data: rawBody, expiresAt: time.Now().Add(ephemeralReportTTL)}
 		b.mu.Unlock()
+		log.Printf("[Box Linux][report] saved taskId=%s deviceId=%s action=%s status=%s",
+			taskID, deviceID, strings.TrimSpace(fmt.Sprint(rep["action"])), strings.TrimSpace(fmt.Sprint(rep["status"])))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "storage": "linux-backup"})
 
 	case http.MethodGet:
@@ -1205,6 +1221,7 @@ func (b *BackupStore) handleReport(w http.ResponseWriter, r *http.Request) {
 		if ok && time.Now().Before(item.expiresAt) {
 			var parsed any
 			if err := json.Unmarshal(item.data, &parsed); err == nil {
+				log.Printf("[Box Linux][report] delivered taskId=%s deviceId=%s", taskID, deviceID)
 				writeJSON(w, http.StatusOK, map[string]any{"found": true, "reports": []any{parsed}})
 				return
 			}
@@ -1238,6 +1255,7 @@ func (b *BackupStore) handleTask(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Task not found"})
 		return
 	}
+	log.Printf("[Box Linux][task] served taskId=%s (%d bytes)", taskID, len(item.data))
 	writeRawJSON(w, http.StatusOK, item.data, "no-store", false)
 }
 
@@ -1429,7 +1447,7 @@ func (b *BackupStore) handlePush(w http.ResponseWriter, r *http.Request) {
 		b.appendRemoteHistoryAndSyncCF(taskObj)
 	}
 
-	taskBytes, err := json.Marshal(taskObj)
+	taskBytes, err := marshalNoEscapeHTML(taskObj)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to encode task"})
 		return
@@ -1464,7 +1482,7 @@ func (b *BackupStore) handlePush(w http.ResponseWriter, r *http.Request) {
 
 	fcmResp, fcmStatus, err := b.sendFcmTopicMessage(topic, fcmData, ttlSec)
 	if err != nil {
-		log.Printf("[fcm-push] error topic=%s action=%s err=%v", topic, action, err)
+		log.Printf("[Box Linux][fcm-push] error topic=%s action=%s err=%v", topic, action, err)
 		if fcmStatus == http.StatusTooManyRequests {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -1491,7 +1509,7 @@ func (b *BackupStore) handlePush(w http.ResponseWriter, r *http.Request) {
 		b.mu.Unlock()
 	}
 
-	log.Printf("[fcm-push] ok topic=%s action=%s taskId=%s inline=%v", topic, action, taskID, inlineMode)
+	log.Printf("[Box Linux][fcm-push] ok topic=%s action=%s taskId=%s inline=%v", topic, action, taskID, inlineMode)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
 		"taskId":         taskID,
